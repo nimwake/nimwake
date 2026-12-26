@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 use crate::registry::AppRegistry;
 use crate::trace::RequestTrace;
 
+pub(crate) use proxy::scheduled_request;
 pub use proxy::GatewayBody;
 
 /// graceful shutdown이 진행 중인 연결을 기다리는 최대 시간.

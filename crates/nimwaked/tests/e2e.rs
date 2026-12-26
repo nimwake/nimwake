@@ -3232,3 +3232,161 @@ fn a_malformed_schedule_refuses_to_start() {
         assert_eq!(code, 78, "`wake = \"{bad}\"`는 기동을 막는다: {output}");
     }
 }
+
+/// app 이름과 문구가 함께 있는 로그 줄 수.
+///
+/// 터미널이 아니어도 필드 이름에 색이 붙을 수 있으므로 `app=x`로 찾지 않는다.
+fn logged(daemon: &Daemon, app: &str, phrase: &str) -> usize {
+    daemon
+        .output()
+        .iter()
+        .filter(|line| line.contains(phrase) && line.contains(app))
+        .count()
+}
+
+/// **재적재로 처음 생긴 일정도 돈다.** (#124, PRD §89)
+///
+/// 스케줄러를 띄울지 기동할 때 한 번만 정하면, 일정 없이 시작한 daemon은
+/// 재시작할 때까지 아무것도 깨우지 않는다. 배포가 바로 이 경로다.
+#[test]
+fn the_first_schedule_added_by_a_reload_runs() {
+    let apps = Apps::new();
+    echo(&apps, "plain", free_port(), Lifecycle::default());
+    let daemon = Daemon::start(&apps);
+
+    echo_scheduled(&apps, "latecomer", free_port(), "* * * * *", "");
+    daemon.reload();
+
+    wait_for(
+        "the reloaded schedule to wake its app",
+        Duration::from_secs(90),
+        || logged(&daemon, "latecomer", "scheduled wake") > 0,
+    );
+}
+
+/// **한 app의 `keep_awake_seconds`가 다른 app의 일정을 밀지 않는다.** (#125, PRD §89)
+///
+/// 이름 순으로 `aheld`가 먼저다. 차례로 기다리면 `bfree`는 10분 뒤에야 깬다.
+/// 같은 app의 겹친 due는 건너뛰고 그 사실을 남긴다.
+#[test]
+fn a_long_keep_awake_does_not_delay_other_schedules() {
+    let apps = Apps::new();
+    echo_scheduled(
+        &apps,
+        "aheld",
+        free_port(),
+        "* * * * *",
+        "keep_awake_seconds = 600",
+    );
+    echo_scheduled(&apps, "bfree", free_port(), "* * * * *", "");
+    let daemon = Daemon::start(&apps);
+
+    wait_for(
+        "the other app to be woken twice",
+        Duration::from_secs(150),
+        || logged(&daemon, "bfree", "scheduled wake") >= 2,
+    );
+    wait_for(
+        "the overlapping wake to be reported",
+        Duration::from_secs(10),
+        || logged(&daemon, "aheld", "skipping a scheduled wake") > 0,
+    );
+    assert_eq!(
+        logged(&daemon, "aheld", "keep_awake_seconds"),
+        1,
+        "깨어 있는 동안 다시 깨우지 않는다: {:?}",
+        daemon.output(),
+    );
+}
+
+/// **`allow`가 LAN뿐이어도 예약 요청은 닿는다.** (#126, PRD §82 · §89)
+///
+/// 같은 loopback에서 온 **바깥 요청은 여전히 `403`이다** — 터널이 그 주소로 온다.
+///
+/// app이 오류로 답하면 WARN이다. 응답을 볼 사람이 없어 로그가 유일한 단서다.
+#[test]
+fn a_scheduled_request_is_not_subject_to_the_allowlist() {
+    let apps = Apps::new();
+    let command = fixture("echo-server").display().to_string();
+    for (name, path) in [("lanonly", "/cron/nightly"), ("failing", "/status/503")] {
+        let port = free_port();
+        apps.manifest(
+            name,
+            &format!(
+                "name = \"{name}\"\n\
+                 [server]\n\
+                 host = \"{name}.localhost\"\n\
+                 port = {port}\n\
+                 allow = [\"192.168.0.0/16\"]\n\
+                 [runtime]\n\
+                 command = [{command:?}, \"{port}\"]\n\
+                 working_dir = \".\"\n\
+                 [schedule]\n\
+                 wake = \"* * * * *\"\n\
+                 path = \"{path}\"\n",
+            ),
+        );
+    }
+    let daemon = Daemon::start(&apps);
+    assert_eq!(daemon.get("lanonly.localhost").status, 403);
+
+    wait_for(
+        "both scheduled requests to be logged",
+        Duration::from_secs(90),
+        || {
+            logged(&daemon, "lanonly", "scheduled request") > 0
+                && logged(&daemon, "failing", "scheduled request") > 0
+        },
+    );
+
+    let output = daemon.output();
+    let line = |app: &str| {
+        output
+            .iter()
+            .find(|line| line.contains("scheduled request") && line.contains(app))
+            .expect("the scheduled request is logged")
+    };
+    assert!(line("lanonly").contains("200"), "{}", line("lanonly"));
+    assert!(line("lanonly").contains("INFO"), "{}", line("lanonly"));
+    assert!(line("failing").contains("503"), "{}", line("failing"));
+    assert!(line("failing").contains("WARN"), "{}", line("failing"));
+
+    assert_eq!(
+        daemon.get("lanonly.localhost").status,
+        403,
+        "app이 깨어 있어도 바깥 요청은 여전히 거절한다",
+    );
+}
+
+/// **밖에서 온 예약 표시는 app에 닿지 않는다.** (#126, PRD §89)
+///
+/// 밑줄로 적은 것도 지운다. CGI·WSGI 계열은 둘을 같은 변수로 읽는다.
+#[test]
+fn a_forged_schedule_marker_is_stripped() {
+    let apps = Apps::new();
+    let port = free_port();
+    apps.app(
+        "echo",
+        port,
+        &[
+            fixture("header-echo-server").display().to_string(),
+            port.to_string(),
+        ],
+        Lifecycle::default(),
+    );
+    let daemon = Daemon::start(&apps);
+
+    let response = daemon
+        .get_with_headers(
+            "echo.localhost",
+            &[
+                ("Nimwake-Scheduled", "1"),
+                ("nimwake_scheduled", "1"),
+                ("x-kept", "yes"),
+            ],
+        )
+        .expect("gateway responds");
+    let body = response.body.to_lowercase();
+    assert!(body.contains("x-kept"), "다른 header는 남는다: {body}");
+    assert!(!body.contains("scheduled"), "위조한 표시가 남았다: {body}");
+}

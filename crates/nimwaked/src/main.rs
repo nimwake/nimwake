@@ -270,28 +270,16 @@ fn serve(specs: Vec<AppSpec>, options: &Options) -> Result<(), Failure> {
 
         // 정해진 시각에 app을 깨운다. (PRD §89)
         //
-        // **일정이 하나도 없으면 띄우지 않는다.** §80이 꺼져 있을 때 ticker를
-        // 띄우지 않는 것과 같은 모양이다 — 전부 잠든 60초 동안 자발적 깨어남이
-        // 0회로 측정되어 있고(§51), 그것을 지킨다.
-        // 일정이 있는 app이 하나라도 있나. 없으면 스케줄러를 띄우지 않는다.
-        let has_schedule = registry
-            .apps()
-            .iter()
-            .any(|handle| handle.spec().schedule.is_some());
-        let scheduler = has_schedule.then(|| {
-            tokio::spawn(nimwake_core::schedule::run(
-                Arc::clone(&registry),
-                addr.port(),
-            ))
-        });
+        // **일정이 없어도 띄운다.** 여기서 한 번 보고 정하면 `SIGHUP`이 처음 더한
+        // 일정을 재시작할 때까지 아무도 보지 않는다 (#124). 일정이 없는 동안은
+        // 타이머 없이 재적재만 기다리므로 자발적 깨어남은 여전히 0회다 (§51).
+        let scheduler = tokio::spawn(nimwake_core::schedule::run(Arc::clone(&registry)));
 
         gateway.serve(await_shutdown(interrupt, terminate)).await;
         reloader.abort();
         reporter.abort();
         evictor.abort();
-        if let Some(scheduler) = scheduler {
-            scheduler.abort();
-        }
+        scheduler.abort();
         // **socket 파일을 명시적으로 지운다.** (PRD §85)
         //
         // 전에는 `abort()`가 `ControlSocket`을 drop시키는 것에 기댔다. 그런데
