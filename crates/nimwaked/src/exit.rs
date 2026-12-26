@@ -64,7 +64,6 @@ impl Failure {
         self.code
     }
 
-    #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(self.code)
     }
