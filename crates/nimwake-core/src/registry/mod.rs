@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use tokio::sync::Notify;
 use tracing::info;
 
 use crate::app::{self, AppHandle, AppSpec};
@@ -98,6 +99,8 @@ pub struct AppRegistry {
     runtime: Arc<dyn Runtime>,
     gateway_port: u16,
     limits: Limits,
+    /// 재적재가 집합을 바꿨다는 알림. 기다리는 쪽은 스케줄러 하나다. (PRD §89)
+    reloaded: Notify,
 }
 
 impl AppRegistry {
@@ -117,6 +120,7 @@ impl AppRegistry {
             runtime,
             gateway_port,
             limits,
+            reloaded: Notify::new(),
         })
     }
 
@@ -219,6 +223,9 @@ impl AppRegistry {
             }
             *self.write() = next;
         }
+        // 정지를 기다리기 **전에** 알린다. 옛 app의 graceful shutdown이 새 일정의
+        // 첫 due를 늦출 이유가 없다. (PRD §89)
+        self.reloaded.notify_one();
 
         // 교체가 끝난 뒤에 정지시킨다. 이 시점부터 routing은 새 집합을 본다.
         let mut pending = Vec::with_capacity(retired.len());
@@ -238,6 +245,14 @@ impl AppRegistry {
         );
 
         Ok(outcome)
+    }
+
+    /// 다음 재적재까지 기다린다. **타이머를 걸지 않는다.** (PRD §89)
+    ///
+    /// 기다리는 쪽이 없을 때 끝난 재적재도 잃지 않는다 — `notify_one`이 permit
+    /// 하나를 남긴다. 그래서 기다리는 쪽은 **하나뿐이어야 한다.**
+    pub(crate) async fn reloaded(&self) {
+        self.reloaded.notified().await;
     }
 
     /// 모든 application을 정지시키고 actor를 종료한다.

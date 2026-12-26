@@ -16,8 +16,7 @@ use http::header::{HeaderName, CONNECTION, TE, TRAILER, TRANSFER_ENCODING, UPGRA
 use http::{Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::combinators::BoxBody;
-use http_body_util::BodyExt;
-use http_body_util::Limited;
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -41,8 +40,14 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 
 const HOP_BY_HOP_EXTRA: [&str; 3] = ["keep-alive", "proxy-authorization", "proxy-connection"];
 
+/// Core가 보낸 예정된 요청이라는 표시. (PRD §89)
+///
+/// **밖에서 온 것은 지운다** ([`strip_scheduled_marker`]). 그래서 gateway를 지난
+/// 요청에는 이 header가 없고, application은 이것으로 예약 요청을 구분할 수 있다.
+const SCHEDULED_MARKER: HeaderName = HeaderName::from_static("nimwake-scheduled");
+
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ProxyError {
+pub(crate) enum ProxyError {
     #[error("failed to connect to backend {addr}: {source}")]
     Connect {
         addr: std::net::SocketAddr,
@@ -58,6 +63,10 @@ pub(super) enum ProxyError {
 
     #[error("backend request failed: {0}")]
     Request(#[source] hyper::Error),
+
+    /// 예정된 요청에서만 난다. 밖에서 온 요청은 hyper가 이미 읽었다. (PRD §89)
+    #[error("the scheduled request is malformed: {0}")]
+    Malformed(#[source] http::Error),
 }
 
 /// proxy 실패를 상태 코드로 옮긴다.
@@ -67,9 +76,10 @@ pub(super) enum ProxyError {
 pub(super) fn status_for(error: &ProxyError) -> http::StatusCode {
     match error {
         ProxyError::ResponseHeaderTimeout { .. } => http::StatusCode::GATEWAY_TIMEOUT,
-        ProxyError::Connect { .. } | ProxyError::Handshake(_) | ProxyError::Request(_) => {
-            http::StatusCode::BAD_GATEWAY
-        }
+        ProxyError::Connect { .. }
+        | ProxyError::Handshake(_)
+        | ProxyError::Request(_)
+        | ProxyError::Malformed(_) => http::StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -109,7 +119,71 @@ pub(super) async fn forward(
     trace: &mut crate::trace::RequestTrace,
 ) -> Result<Response<GatewayBody>, ProxyError> {
     let addr = lease.backend().addr();
+    let request = to_backend_request(request, peer, max_body_bytes);
+    let (connected_at, response) = send(addr, request, header_timeout).await?;
 
+    trace.backend_connected_at(connected_at);
+
+    let (parts, body) = response.into_parts();
+    let mut response = Response::from_parts(parts, LeasedBody { inner: body, lease }.boxed());
+    strip_hop_by_hop(response.headers_mut());
+
+    Ok(response)
+}
+
+/// 예정된 요청 하나를 **backend로 바로** 보내고 상태 코드를 돌려준다. (PRD §89)
+///
+/// gateway의 listener를 지나지 않는다. 지나면 Core 자신이 `127.0.0.1` peer가 되어
+/// `allow`(§82)가 LAN뿐인 app이 자기 일정을 `403`으로 거절한다 (#126). `allow`는
+/// **밖에서 온 peer**에 대한 규칙이고 이 요청에는 peer가 없다.
+///
+/// `lease`를 빌린다. 요청이 도는 동안 app이 잠들지 않게 하는 것이 그것이다.
+///
+/// body는 버리되 **끝까지 읽는다.** 중간에 끊으면 app이 쓰는 쪽에서 오류를 본다.
+/// body에는 상한이 없다 — 밖에서 온 요청과 같다 (§75).
+pub(crate) async fn scheduled_request(
+    lease: &RequestLease,
+    host: &str,
+    path: &str,
+    header_timeout: Duration,
+) -> Result<http::StatusCode, ProxyError> {
+    let request = to_scheduled_request(host, path).map_err(ProxyError::Malformed)?;
+    let (_, response) = send(lease.backend().addr(), request, header_timeout).await?;
+
+    let status = response.status();
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        frame.map_err(ProxyError::Request)?;
+    }
+    Ok(status)
+}
+
+fn to_scheduled_request(host: &str, path: &str) -> Result<Request<Empty<Bytes>>, http::Error> {
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let mut request = Request::get(format!("{slash}{path}"))
+        .header(http::header::HOST, host)
+        .header(SCHEDULED_MARKER, "1")
+        .body(Empty::new())?;
+    // app은 지금까지 이 값을 봤다. XFF를 요구하는 app이 예약 요청에서만 깨지지
+    // 않도록 그대로 둔다. (PRD §81)
+    append_forwarded_for(
+        request.headers_mut(),
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    );
+    Ok(request)
+}
+
+/// 새 연결로 요청을 보내고 응답 header까지 기다린다. 연결된 시각을 함께 돌려준다.
+async fn send<B>(
+    addr: std::net::SocketAddr,
+    request: Request<B>,
+    header_timeout: Duration,
+) -> Result<(tokio::time::Instant, Response<Incoming>), ProxyError>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     // 상한은 **응답 header가 돌아오기까지만** 적용한다. (PRD §75)
     //
     // body에는 걸지 않는다. 큰 파일이나 천천히 흐르는 응답을 끊지 않기 위해서다.
@@ -120,7 +194,7 @@ pub(super) async fn forward(
     // 막으려는 것은 느린 응답이 아니라 **오지 않는 응답**이다.
     // 연결 수립 시각을 블록 밖으로 내보낸다. `trace`를 블록이 붙잡으면 await를
     // 넘는 가변 대여가 되므로, 값으로 돌려받아 밖에서 기록한다. (PRD §72)
-    let (connected_at, response) = tokio::time::timeout(header_timeout, async {
+    tokio::time::timeout(header_timeout, async {
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|source| ProxyError::Connect { addr, source })?;
@@ -138,7 +212,7 @@ pub(super) async fn forward(
         });
 
         let response = sender
-            .send_request(to_backend_request(request, peer, max_body_bytes))
+            .send_request(request)
             .await
             .map_err(ProxyError::Request)?;
 
@@ -147,15 +221,7 @@ pub(super) async fn forward(
     .await
     .map_err(|_| ProxyError::ResponseHeaderTimeout {
         limit: header_timeout,
-    })??;
-
-    trace.backend_connected_at(connected_at);
-
-    let (parts, body) = response.into_parts();
-    let mut response = Response::from_parts(parts, LeasedBody { inner: body, lease }.boxed());
-    strip_hop_by_hop(response.headers_mut());
-
-    Ok(response)
+    })?
 }
 
 /// 들어온 요청을 backend로 보낼 형태로 바꾼다.
@@ -182,6 +248,7 @@ fn to_backend_request(
     }
 
     strip_hop_by_hop(&mut parts.headers);
+    strip_scheduled_marker(&mut parts.headers);
     append_forwarded_for(&mut parts.headers, peer);
 
     // `Content-Length`가 선언한 크기는 gateway가 이미 봤다. 여기는 **흐르면서
@@ -240,6 +307,22 @@ fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
         headers.remove(name);
     }
     for name in HOP_BY_HOP_EXTRA {
+        headers.remove(name);
+    }
+}
+
+/// 밖에서 온 예약 표시를 지운다. (PRD §89)
+///
+/// **밑줄로 적은 것도 지운다.** CGI·WSGI 계열은 `Nimwake_Scheduled`와
+/// `Nimwake-Scheduled`를 같은 변수(`HTTP_NIMWAKE_SCHEDULED`)로 읽는다. 하나만
+/// 지우면 그런 app에서는 위조가 통한다.
+fn strip_scheduled_marker(headers: &mut http::HeaderMap) {
+    let forged: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().replace('_', "-") == SCHEDULED_MARKER.as_str())
+        .cloned()
+        .collect();
+    for name in forged {
         headers.remove(name);
     }
 }
@@ -373,6 +456,16 @@ mod tests {
         let mut headers = headers_with(&["", "  "]);
         append_forwarded_for(&mut headers, peer("10.0.0.5:4000"));
         assert_eq!(forwarded(&headers), "10.0.0.5");
+    }
+
+    /// 예약 요청은 표시·host·경로를 담는다. 빠진 `/`는 채운다. (PRD §89)
+    #[test]
+    fn a_scheduled_request_is_marked() {
+        let request = to_scheduled_request("a.localhost", "cron/x?y=1").expect("valid");
+        assert_eq!(request.uri(), "/cron/x?y=1");
+        assert_eq!(request.headers()["host"], "a.localhost");
+        assert_eq!(request.headers()["nimwake-scheduled"], "1");
+        assert_eq!(forwarded(request.headers()), "127.0.0.1");
     }
 
     /// `X-Forwarded-Proto`는 건드리지 않는다. Core는 TLS를 제공하지 않는다. (PRD §81)
