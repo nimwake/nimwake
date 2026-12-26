@@ -114,6 +114,14 @@ fn respond(stream: TcpStream) -> std::io::Result<()> {
         return Ok(());
     };
 
+    // `GET /status/503`은 그 상태 코드로 답한다. app이 오류를 돌려주는 경우를 본다. (PRD §89)
+    let status = request
+        .line
+        .strip_prefix("GET /status/")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(200);
+
     let payload = if request.line.starts_with("POST /echo") {
         request.body
     } else if request.line.starts_with("GET /cwd") {
@@ -133,7 +141,7 @@ fn respond(stream: TcpStream) -> std::io::Result<()> {
     let mut stream = reader.into_inner();
     write!(
             stream,
-        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status} Fixture\r\ncontent-length: {}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n",
         payload.len()
     )?;
     stream.write_all(&payload)?;

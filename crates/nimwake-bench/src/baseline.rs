@@ -109,7 +109,7 @@ impl Change {
     /// 변화율. 이전 값이 0이면 비율을 낼 수 없다.
     pub fn percent(&self) -> Option<f64> {
         (self.previous.abs() > f64::EPSILON)
-            .then(|| (self.current - self.previous) / self.previous * 100.0)
+            .then_some((self.current - self.previous) / self.previous * 100.0)
     }
 
     /// 눈에 띄는 악화인가. 경고 표시에만 쓴다.
