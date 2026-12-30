@@ -90,7 +90,9 @@ registry를 구성할 때 다음을 검증하고, 하나라도 위반하면 **�
 unique name
 unique host
 unique port
-port != gateway port
+port != gateway port, port != 0
+host · alias에 `*` · `/` · 공백이 없다   Host header가 될 수 없어 모든 요청이 404가 된다
+[schedule] path가 요청 경로가 된다     아니면 예약 요청이 매번 실패한다 (§89)
 valid command (non-empty)
 valid working_dir (존재하는 경로)
 idle/startup/shutdown timeout > 0
@@ -569,6 +571,8 @@ scale-to-zero와 뜻이 맞지 않는다.
 목록·범위·간격의 문법이 틀렸다
 간격이 0이다
 일과 요일을 동시에 제한한다
+그런 날이 없다 — `0 0 31 2 *`
+`path`로 요청을 만들 수 없다 — 공백은 `%20`으로 적는다
 ```
 
 ### 바꾸지 않는 것

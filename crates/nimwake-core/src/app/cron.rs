@@ -82,6 +82,9 @@ pub enum CronError {
     #[error("`{raw}`: a step of 0 never matches")]
     ZeroStep { raw: String },
 
+    #[error("`{raw}`: no month it names has that day, so it would never run")]
+    NeverDue { raw: String },
+
     /// **표준 cron은 이 경우를 OR로 읽는다.** AND로 읽는 사람이 많다.
     ///
     /// `0 3 1 * 1`은 "매월 1일 **또는** 매주 월요일"이고, AND로 기대한 사람에게는
@@ -117,6 +120,16 @@ impl Cron {
         let weekday_restricted = parts[4] != "*";
         if day_restricted && weekday_restricted {
             return Err(CronError::BothDayFields {
+                raw: raw.to_owned(),
+            });
+        }
+
+        // `0 0 31 2 *`은 문법이 맞지만 그런 날이 없다. 받아 주면 한 번도 깨우지
+        // 않고 아무 말도 없다. 2월은 29일까지 본다 — 윤년에는 온다.
+        let possible = (1..=12)
+            .any(|month| bit(sets[3], month) && (1..=longest(month)).any(|day| bit(sets[2], day)));
+        if !possible {
+            return Err(CronError::NeverDue {
                 raw: raw.to_owned(),
             });
         }
@@ -183,6 +196,15 @@ impl<'de> serde::Deserialize<'de> for Cron {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// 그 달이 가장 길 때의 날 수.
+const fn longest(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 
@@ -442,11 +464,6 @@ mod tests {
             assert!(slow.is_some(), "`{expr}`");
             assert_eq!(cron.next_after(from), slow, "`{expr}`");
         }
-        // 2월 31일은 오지 않는다.
-        assert_eq!(
-            Cron::parse("0 0 31 2 *").expect("valid").next_after(from),
-            None
-        );
     }
 
     fn render_next(expr: &str, from: &str) -> String {
@@ -548,6 +565,9 @@ mod tests {
             ("5-1 * * * *", "Malformed"),
             ("1,,2 * * * *", "Malformed"),
             ("@daily", "FieldCount"),
+            ("0 0 31 2 *", "NeverDue"),
+            ("0 0 30 2 *", "NeverDue"),
+            ("0 0 31 4,6,9,11 *", "NeverDue"),
         ] {
             let error = Cron::parse(expr).expect_err("거부되어야 한다");
             let name = match error {
@@ -556,8 +576,17 @@ mod tests {
                 CronError::ZeroStep { .. } => "ZeroStep",
                 CronError::Malformed { .. } => "Malformed",
                 CronError::BothDayFields { .. } => "BothDayFields",
+                CronError::NeverDue { .. } => "NeverDue",
             };
             assert_eq!(name, expected, "`{expr}`");
+        }
+    }
+
+    /// 드물게라도 오는 날은 받는다.
+    #[test]
+    fn a_rare_day_is_still_accepted() {
+        for expr in ["0 0 29 2 *", "0 0 31 * *", "0 0 31 2,3 *", "0 0 30 4 *"] {
+            assert!(Cron::parse(expr).is_ok(), "`{expr}`");
         }
     }
 
