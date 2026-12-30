@@ -179,8 +179,11 @@ where
                         "`--max-request-body-mb` expects a number, got `{raw}`"
                     ))
                 })?;
-                options.request_limits.max_request_body_bytes =
-                    (megabytes > 0).then(|| megabytes * 1024 * 1024);
+                // 곱이 넘치면 릴리스 빌드에서는 **조용히 작은 상한이 된다.**
+                let bytes = megabytes.checked_mul(1024 * 1024).ok_or_else(|| {
+                    Failure::config(format!("`--max-request-body-mb` is too large: `{raw}`"))
+                })?;
+                options.request_limits.max_request_body_bytes = (bytes > 0).then_some(bytes);
             }
 
             // 켜야 생긴다. 아무도 요구하지 않은 파일을 만들지 않는다. (PRD §85)
@@ -335,6 +338,16 @@ mod tests {
 
         let options = parse_args(&["--max-request-body-mb", "0"]).expect("valid");
         assert_eq!(options.request_limits.max_request_body_bytes, None);
+    }
+
+    /// 바이트로 바꿀 때 넘치는 값은 설정 오류다. 2^44 MB는 정확히 0이 된다.
+    #[test]
+    fn a_body_limit_that_overflows_is_rejected() {
+        for raw in ["17592186044416", "17592186044417", "18446744073709551615"] {
+            let failure = parse_args(&["--max-request-body-mb", raw]).expect_err(raw);
+            assert_eq!(failure.code(), 78, "{raw}");
+        }
+        assert!(parse_args(&["--max-request-body-mb", "17592186044415"]).is_ok());
     }
 
     /// 숫자가 아니면 설정 오류다.

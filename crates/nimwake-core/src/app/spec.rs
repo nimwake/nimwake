@@ -217,8 +217,20 @@ impl AppSpec {
         if self.name.trim().is_empty() {
             return Err(ValidationError::EmptyName { app: app() });
         }
-        if self.server.host.trim().is_empty() {
+        if crate::registry::normalize_host(&self.server.host).is_empty() {
             return Err(ValidationError::EmptyHost { app: app() });
+        }
+        // **어떤 요청도 닿을 수 없는 host를 받아 주지 않는다.** 받으면 app은
+        // 등록되고 모든 요청이 404가 되어, 운영자는 DNS부터 의심한다.
+        if is_unreachable_host(&self.server.host) {
+            return Err(ValidationError::UnreachableHost {
+                app: app(),
+                host: self.server.host.clone(),
+            });
+        }
+        // port 0은 "아무 port나"라는 뜻이라 gateway가 접속할 곳이 없다.
+        if self.server.port == 0 {
+            return Err(ValidationError::ZeroPort { app: app() });
         }
         // alias 하나하나의 검사. (PRD §87) 다른 app과 겹치는지는 registry의
         // 전체 검증이 본다 — 여기서는 이 manifest 안에서 알 수 있는 것만 본다.
@@ -232,6 +244,12 @@ impl AppSpec {
                     alias: alias.clone(),
                 });
             }
+            if is_unreachable_host(alias) {
+                return Err(ValidationError::UnreachableHost {
+                    app: app(),
+                    host: alias.clone(),
+                });
+            }
             // 대표 host와 같으면 둘 중 하나는 뜻이 없다. port suffix와 대소문자를
             // 무시하고 비교해야 `Blog.COM:8080`과 `blog.com`을 같게 본다.
             if crate::registry::normalize_host(alias)
@@ -241,6 +259,12 @@ impl AppSpec {
                     app: app(),
                     alias: alias.clone(),
                 });
+            }
+        }
+
+        if let Some(path) = self.schedule.as_ref().and_then(|s| s.path.as_deref()) {
+            if scheduled_target(path).parse::<http::Uri>().is_err() {
+                return Err(ValidationError::InvalidSchedulePath { app: app() });
             }
         }
 
@@ -285,6 +309,27 @@ impl AppSpec {
 
         Ok(())
     }
+}
+
+/// `Host` header 값이 될 수 없는 문자가 있는가. 와일드카드도 뜻이 없다. (PRD §87)
+///
+/// 이름의 문법 전체를 검사하지 않는다. **지금 동작하는 manifest를 거부하지 않는
+/// 것**이 먼저다 — 밑줄이 든 이름도 실제로 닿는다.
+fn is_unreachable_host(raw: &str) -> bool {
+    // `http://a.x`는 port를 떼면서 `http`가 된다. 떼기 전에 본다.
+    if raw.contains("://") {
+        return true;
+    }
+    crate::registry::normalize_host(raw)
+        .contains(|c: char| c == '*' || c == '/' || c.is_whitespace())
+}
+
+/// 예약 요청의 대상. 앞의 `/`는 빠뜨려도 된다. (PRD §89)
+///
+/// 검증과 실제 요청이 같은 것을 쓴다. 다르면 검증을 통과한 경로가 실패한다.
+pub(crate) fn scheduled_target(path: &str) -> String {
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    format!("{slash}{path}")
 }
 
 #[cfg(test)]
@@ -358,6 +403,94 @@ working_dir = "."
     fn rejects_unknown_fields() {
         let source = format!("{MANIFEST}\n[lifecycle]\nidle_timeout_secondz = 1\n");
         assert!(AppSpec::from_toml(&source).is_err());
+    }
+
+    /// **어떤 요청도 닿지 못하는 host는 거부한다.** 받으면 app은 등록되고 모든
+    /// 요청이 404가 된다. alias도 같다.
+    #[test]
+    fn rejects_a_host_no_request_can_match() {
+        for host in ["*.example.com", "http://a.example.com", "a b", "a/b"] {
+            let source = MANIFEST.replace("hello.localhost", host);
+            let spec = AppSpec::from_toml(&source).expect("manifest parses");
+            assert_eq!(
+                spec.validate(),
+                Err(ValidationError::UnreachableHost {
+                    app: "hello".to_owned(),
+                    host: host.to_owned(),
+                }),
+                "`{host}`",
+            );
+        }
+
+        let source = MANIFEST.replace("port = 3101", "port = 3101\naliases = [\"a/b\"]");
+        let spec = AppSpec::from_toml(&source).expect("manifest parses");
+        assert!(matches!(
+            spec.validate(),
+            Err(ValidationError::UnreachableHost { .. })
+        ));
+    }
+
+    /// port만 적은 host는 이름이 없다.
+    #[test]
+    fn rejects_a_host_that_is_only_a_port() {
+        let source = MANIFEST.replace("hello.localhost", ":8080");
+        let spec = AppSpec::from_toml(&source).expect("manifest parses");
+        assert!(matches!(
+            spec.validate(),
+            Err(ValidationError::EmptyHost { .. })
+        ));
+    }
+
+    /// **지금 닿는 이름은 계속 받는다.** 조이다가 도는 app을 막으면 안 된다.
+    #[test]
+    fn keeps_accepting_hosts_that_work() {
+        for host in [
+            "Blog.Example.COM",
+            "a.example.com:8080",
+            "my_app.local",
+            "한글.local",
+        ] {
+            let source = MANIFEST.replace("hello.localhost", host);
+            let spec = AppSpec::from_toml(&source).expect("manifest parses");
+            assert_eq!(spec.validate(), Ok(()), "`{host}`");
+        }
+    }
+
+    #[test]
+    fn rejects_port_zero() {
+        let source = MANIFEST.replace("port = 3101", "port = 0");
+        let spec = AppSpec::from_toml(&source).expect("manifest parses");
+        assert_eq!(
+            spec.validate(),
+            Err(ValidationError::ZeroPort {
+                app: "hello".to_owned()
+            })
+        );
+    }
+
+    /// 요청을 만들 수 없는 경로는 거부하고, 만들 수 있는 것은 받는다. (PRD §89)
+    #[test]
+    fn a_schedule_path_must_form_a_request() {
+        let validate = |path: &str| {
+            let source = format!("{MANIFEST}\n[schedule]\nwake = \"0 3 * * *\"\npath = {path:?}\n");
+            AppSpec::from_toml(&source)
+                .expect("manifest parses")
+                .validate()
+        };
+
+        let error = validate("/run?token=s3cret now").expect_err("공백은 URI에 올 수 없다");
+        assert!(
+            matches!(error, ValidationError::InvalidSchedulePath { .. }),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("s3cret"),
+            "값을 옮기지 않는다: {error}"
+        );
+
+        for path in ["/cron/nightly", "cron", "", "/a%20b?x=1&y=2"] {
+            assert_eq!(validate(path), Ok(()), "`{path}`");
+        }
     }
 
     #[test]

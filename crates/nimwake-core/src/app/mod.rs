@@ -8,7 +8,7 @@ mod effect;
 mod handle;
 mod lease;
 mod manager;
-mod spec;
+pub(crate) mod spec;
 mod state;
 mod transition;
 

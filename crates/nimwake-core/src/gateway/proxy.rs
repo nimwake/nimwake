@@ -159,8 +159,7 @@ pub(crate) async fn scheduled_request(
 }
 
 fn to_scheduled_request(host: &str, path: &str) -> Result<Request<Empty<Bytes>>, http::Error> {
-    let slash = if path.starts_with('/') { "" } else { "/" };
-    let mut request = Request::get(format!("{slash}{path}"))
+    let mut request = Request::get(crate::app::spec::scheduled_target(path))
         .header(http::header::HOST, host)
         .header(SCHEDULED_MARKER, "1")
         .body(Empty::new())?;

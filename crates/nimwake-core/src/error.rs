@@ -151,6 +151,20 @@ pub enum ValidationError {
     #[error("app `{app}`: alias `{alias}` contains `*` — wildcards are not accepted (PRD §87)")]
     WildcardAlias { app: String, alias: String },
 
+    /// `Host` header에 올 수 없는 문자가 있어 어떤 요청도 닿지 못한다. (PRD §21)
+    #[error("app `{app}`: host `{host}` can never match a request — write a bare hostname, without `*`, `/` or spaces")]
+    UnreachableHost { app: String, host: String },
+
+    #[error("app `{app}`: port must not be 0")]
+    ZeroPort { app: String },
+
+    /// 예약 요청을 만들 수 없다. 받아 주면 매번 실패하고 로그에만 남는다. (PRD §89)
+    ///
+    /// 값을 적지 않는다. 이 문장은 `last_reload`(§85)로도 나가고, 경로에는 토큰이
+    /// 들어 있을 수 있다.
+    #[error("app `{app}`: [schedule] path is not a valid request path — percent-encode spaces")]
+    InvalidSchedulePath { app: String },
+
     #[error("app `{app}`: command must not be empty")]
     EmptyCommand { app: String },
 
