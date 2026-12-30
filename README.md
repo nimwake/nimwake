@@ -80,8 +80,10 @@ Not yet:
 - persistent state across daemon restarts: a restart stops every application
 - commands that change state (`wake`, `sleep`, `restart`) — `status` only, for now
 
-Nimwake is **pre-1.0 and not ready for production use**. The HTTP contract and
-the manifest format may still change.
+Nimwake is **pre-1.0 and not ready for production use**. What `v1.0.0` will
+promise — the manifest, HTTP statuses, flags, exit codes and status JSON — is
+written down in [CONTRACT.md](CONTRACT.md). Until then it may still change; after
+it, only in a major version.
 
 ## Security
 
@@ -416,10 +418,9 @@ startup_timeout_seconds = 5
 shutdown_timeout_seconds = 5
 ```
 
-Nimwake is pre-1.0, so the manifest format may still change. Defaults for
-every `[lifecycle]` key are in
-[§21](.docs/prd/02-architecture/05-manifest-and-readiness.md) — a machine check
-keeps that section and the code in agreement.
+Every key and its default is in [CONTRACT.md](CONTRACT.md#manifest) — a machine
+check keeps that page and the code in agreement. Upgrade the daemon before using a
+new key: an older one refuses keys it does not know.
 
 ---
 

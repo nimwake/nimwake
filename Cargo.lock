@@ -263,6 +263,7 @@ dependencies = [
  "nimwake-core",
  "nimwake-fixtures",
  "nix",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

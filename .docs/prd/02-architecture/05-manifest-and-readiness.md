@@ -68,7 +68,7 @@ manifest의 계약은 다음 한 문장이다.
 
 > 이 command를 실행하면 이 port에서 HTTP application이 listen한다.
 
-manifest schema는 `v0.1.0` 이전까지 변경될 수 있다.
+키와 기본값의 약속은 [CONTRACT.md](../../../CONTRACT.md#manifest)에 있다. `v1.0.0`부터는 major에서만 깬다. → [§90](../03-delivery/09-v1-decision.md#90-100-결정)
 
 ---
 

@@ -64,6 +64,7 @@
 - [CI Strategy](prd/03-delivery/06-ci-strategy.md)
 - [Performance Goals와 Regression](prd/03-delivery/07-performance-baseline.md)
 - [Core MVP Definition of Done](prd/03-delivery/08-definition-of-done.md)
+- [1.0.0 결정](prd/03-delivery/09-v1-decision.md)
 
 **플랫폼 · 이후**
 
