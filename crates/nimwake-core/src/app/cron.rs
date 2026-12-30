@@ -94,6 +94,8 @@ pub enum CronError {
     BothDayFields { raw: String },
 }
 
+const MINUTES_PER_DAY: u64 = 24 * 60;
+
 impl Cron {
     /// 표현식을 읽는다. 틀리면 기동을 막는다. (PRD §89)
     pub fn parse(raw: &str) -> Result<Self, CronError> {
@@ -130,9 +132,9 @@ impl Cron {
 
     /// `after`보다 **뒤**인 가장 이른 due. UTC.
     ///
-    /// 분 단위로 훑는다. 가장 드문 일정(2월 29일 같은 것은 받지 않으므로)도 네 해
-    /// 안에 반드시 걸리고, 분 단위 반복은 최악에도 백만 번 남짓이다 — 기동 때 한
-    /// 번, 그리고 due마다 한 번만 부른다.
+    /// 맞지 않는 날은 통째로 건너뛰고, 맞는 날만 분 단위로 훑는다. 전부 분 단위로
+    /// 훑으면 드문 일정은 최악에 이백만 번을 넘는데, `status`(§85)가 물을 때마다
+    /// 이것을 부른다.
     #[must_use]
     pub fn next_after(&self, after: SystemTime) -> Option<SystemTime> {
         let start = after.duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -143,7 +145,11 @@ impl Cron {
         let limit = minute + 4 * 366 * 24 * 60;
         while minute < limit {
             let stamp = Timestamp::from_minute(minute);
-            if self.matches(&stamp) {
+            if !self.matches_date(&stamp) {
+                minute = (minute / MINUTES_PER_DAY + 1) * MINUTES_PER_DAY;
+                continue;
+            }
+            if bit(self.minutes, stamp.minute) && bit(self.hours, stamp.hour) {
                 return Some(UNIX_EPOCH + Duration::from_secs(minute * 60));
             }
             minute += 1;
@@ -151,14 +157,10 @@ impl Cron {
         None
     }
 
-    fn matches(&self, at: &Timestamp) -> bool {
-        if bit(self.minutes, at.minute) && bit(self.hours, at.hour) && bit(self.months, at.month) {
-            // 일과 요일은 **둘 다 제한될 수 없다**(parse에서 거부한다). 그래서
-            // 여기서는 각자 검사하면 되고 표준 cron의 OR 문제가 생기지 않는다.
-            bit(self.days, at.day) && bit(self.weekdays, at.weekday)
-        } else {
-            false
-        }
+    fn matches_date(&self, at: &Timestamp) -> bool {
+        // 일과 요일은 **둘 다 제한될 수 없다**(parse에서 거부한다). 그래서
+        // 여기서는 각자 검사하면 되고 표준 cron의 OR 문제가 생기지 않는다.
+        bit(self.months, at.month) && bit(self.days, at.day) && bit(self.weekdays, at.weekday)
     }
 }
 
@@ -284,6 +286,7 @@ fn parse_value(raw: &str, field: &Field, part: &str, text: &str) -> Result<u32, 
 /// `chrono`를 들이지 않는다. 필요한 것은 "이 분이 표현식에 맞나"뿐이고, 그것은
 /// 윤년 규칙 하나로 끝난다.
 struct Timestamp {
+    year: u64,
     minute: u32,
     hour: u32,
     day: u32,
@@ -323,6 +326,7 @@ impl Timestamp {
         }
 
         Self {
+            year,
             minute,
             hour,
             day: u32::try_from(days).unwrap_or(0) + 1,
@@ -330,6 +334,23 @@ impl Timestamp {
             weekday,
         }
     }
+}
+
+/// `2026-01-01T18:00:00Z`. 초 아래는 버린다. (PRD §85)
+pub(crate) fn rfc3339(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let stamp = Timestamp::from_minute(seconds / 60);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        stamp.year,
+        stamp.month,
+        stamp.day,
+        stamp.hour,
+        stamp.minute,
+        seconds % 60,
+    )
 }
 
 const fn is_leap(year: u64) -> bool {
@@ -380,6 +401,52 @@ mod tests {
         }
         days += day - 1;
         UNIX_EPOCH + Duration::from_secs(((days * 24 + hour) * 60 + minute) * 60)
+    }
+
+    #[test]
+    fn it_formats_rfc3339() {
+        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            rfc3339(at("2028-02-29 23:59") + Duration::from_millis(7_999)),
+            "2028-02-29T23:59:07Z",
+        );
+    }
+
+    /// 날을 건너뛰는 것이 답을 바꾸지 않는다. 분 단위로 훑은 것과 같아야 한다.
+    #[test]
+    fn skipping_days_finds_the_same_due() {
+        let from = at("2026-12-30 13:37");
+        for expr in [
+            "* * * * *",
+            "0 18 * * *",
+            "30 13 * * *",
+            "0 3 * * 1",
+            "59 23 31 12 *",
+            "0 0 29 2 *",
+        ] {
+            let cron = Cron::parse(expr).expect("valid");
+            let start = from
+                .duration_since(UNIX_EPOCH)
+                .expect("after epoch")
+                .as_secs()
+                / 60
+                + 1;
+            let slow = (start..start + 4 * 366 * MINUTES_PER_DAY)
+                .find(|minute| {
+                    let stamp = Timestamp::from_minute(*minute);
+                    cron.matches_date(&stamp)
+                        && bit(cron.minutes, stamp.minute)
+                        && bit(cron.hours, stamp.hour)
+                })
+                .map(|minute| UNIX_EPOCH + Duration::from_secs(minute * 60));
+            assert!(slow.is_some(), "`{expr}`");
+            assert_eq!(cron.next_after(from), slow, "`{expr}`");
+        }
+        // 2월 31일은 오지 않는다.
+        assert_eq!(
+            Cron::parse("0 0 31 2 *").expect("valid").next_after(from),
+            None
+        );
     }
 
     fn render_next(expr: &str, from: &str) -> String {

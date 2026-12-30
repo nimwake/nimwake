@@ -11,13 +11,16 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
 
-use crate::AppRegistry;
+use crate::app::cron::rfc3339;
+use crate::registry::LastReload;
+use crate::schedule::{LastWake, WakeResult};
+use crate::{AppHandle, AppRegistry};
 
 /// 이 형식의 번호. (PRD §85)
 ///
@@ -240,8 +243,9 @@ async fn status_response(registry: &AppRegistry) -> String {
     let mut apps = Vec::new();
     for handle in registry.apps() {
         let host = handle.host().to_owned();
+        let schedule = schedule_value(&handle, SystemTime::now());
         match handle.status().await {
-            Ok(status) => apps.push(app_object(&host, &status)),
+            Ok(status) => apps.push(app_object(&host, &status, &schedule)),
             // actor가 내려갔으면 그 사실이 상태다. 전체를 멈추지 않는다. (§79와 같다)
             Err(error) => apps.push(format!(
                 r#"{{"name":"{}","host":"{}","state":"unreachable","error":"{}"}}"#,
@@ -253,13 +257,66 @@ async fn status_response(registry: &AppRegistry) -> String {
     }
 
     format!(
-        r#"{{"contract":{CONTRACT},"version":"{}","apps":[{}]}}"#,
+        r#"{{"contract":{CONTRACT},"version":"{}","apps":[{}],"last_reload":{}}}"#,
         escape(env!("CARGO_PKG_VERSION")),
         apps.join(","),
+        reload_value(registry.last_reload().as_ref()),
     )
 }
 
-fn app_object(host: &str, status: &crate::app::AppStatus) -> String {
+/// `last_reload`의 값. (PRD §76, §85)
+fn reload_value(last: Option<&LastReload>) -> String {
+    let Some(last) = last else {
+        return "null".to_owned();
+    };
+    format!(
+        r#"{{"seq":{},"at":"{}","ok":{},"error":{}}}"#,
+        last.seq,
+        rfc3339(last.at),
+        last.error.is_none(),
+        last.error.as_ref().map_or_else(
+            || "null".to_owned(),
+            |error| format!(r#""{}""#, escape(error))
+        ),
+    )
+}
+
+/// app 객체의 `schedule`. 일정이 없으면 `null`. (PRD §85, §89)
+fn schedule_value(handle: &AppHandle, now: SystemTime) -> String {
+    let Some(schedule) = &handle.spec().schedule else {
+        return "null".to_owned();
+    };
+    format!(
+        r#"{{"next_at":{},"last":{}}}"#,
+        // 스케줄러가 쓰는 것과 같은 계산이다. 따로 들고 있으면 어긋난다.
+        time_value(schedule.wake.next_after(now)),
+        handle
+            .last_wake()
+            .map_or_else(|| "null".to_owned(), wake_value),
+    )
+}
+
+fn wake_value(last: LastWake) -> String {
+    let (result, status) = match last.result {
+        None => ("null", None),
+        Some(WakeResult::Ok(status)) => (r#""ok""#, status),
+        Some(WakeResult::StartFailed) => (r#""start_failed""#, None),
+        Some(WakeResult::RequestFailed(status)) => (r#""request_failed""#, status),
+        Some(WakeResult::Skipped) => (r#""skipped""#, None),
+    };
+    format!(
+        r#"{{"due_at":{},"started_at":{},"result":{result},"status":{}}}"#,
+        time_value(Some(last.due)),
+        time_value(last.started),
+        status.map_or_else(|| "null".to_owned(), |status| status.to_string()),
+    )
+}
+
+fn time_value(at: Option<SystemTime>) -> String {
+    at.map_or_else(|| "null".to_owned(), |at| format!(r#""{}""#, rfc3339(at)))
+}
+
+fn app_object(host: &str, status: &crate::app::AppStatus, schedule: &str) -> String {
     let mut fields = vec![
         format!(r#""name":"{}""#, escape(&status.name)),
         format!(r#""host":"{}""#, escape(host)),
@@ -286,6 +343,9 @@ fn app_object(host: &str, status: &crate::app::AppStatus) -> String {
         Some(error) => format!(r#""error":"{}""#, escape(&error.to_string())),
         None => r#""error":null"#.to_owned(),
     });
+    // **맨 끝에 둔다.** `{`에서 줄을 나눠 app 하나를 읽는 쪽이 이미 있다
+    // (nimwake-android v0.7.0까지). 앞에 두면 그 뒤의 필드가 다른 줄로 밀린다.
+    fields.push(format!(r#""schedule":{schedule}"#));
 
     format!("{{{}}}", fields.join(","))
 }
@@ -331,6 +391,30 @@ mod tests {
             parse_command(r#"  { "other": 1, "command" : "status" }  "#),
             Some("status".to_owned()),
         );
+    }
+
+    #[test]
+    fn it_renders_a_wake() {
+        let due = SystemTime::UNIX_EPOCH;
+        let render = |started, result| {
+            wake_value(LastWake {
+                due,
+                started,
+                result,
+            })
+        };
+        assert_eq!(
+            render(
+                Some(due + Duration::from_secs(61)),
+                Some(WakeResult::RequestFailed(Some(503))),
+            ),
+            r#"{"due_at":"1970-01-01T00:00:00Z","started_at":"1970-01-01T00:01:01Z","result":"request_failed","status":503}"#,
+        );
+        assert_eq!(
+            render(None, Some(WakeResult::Skipped)),
+            r#"{"due_at":"1970-01-01T00:00:00Z","started_at":null,"result":"skipped","status":null}"#,
+        );
+        assert!(render(Some(due), None).contains(r#""result":null"#));
     }
 
     /// JSON이 아니거나 `command`가 없으면 `None`.

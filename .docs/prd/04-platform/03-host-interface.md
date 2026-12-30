@@ -418,11 +418,59 @@ logs        파일을 읽는 것. socket이 필요 없다
 ```text
 contract    이 형식의 번호
 version     돌고 있는 daemon의 버전 — 디스크의 바이너리와 다를 수 있다 (§74)
-apps[]      name · host · state · pid · active · pending · since_ms · idle_ms · error
+apps[]      name · host · state · pid · active · pending · since_ms · idle_ms · error · schedule
+last_reload 마지막으로 마친 재적재. 기동한 뒤로 없었으면 null
 ```
 
 `pid`는 OS pid다. 내부 식별자가 아니라 `ps`와 맞출 수 있는 값이어야 한다 —
 §79에서 한 번 틀렸던 것이다.
+
+시각은 모두 UTC, `2026-01-01T18:00:00Z` 형식이다.
+
+### `last_reload` — 재적재가 받아들여졌는가
+
+`SIGHUP`(§76)은 답이 없다. 그래서 배포하는 쪽이 로그에서 `reloaded:`를 찾았고, 그것은
+위에서 `status`에 대해 없앤 것과 같은 문제다 — 로그에는 app의 출력도 섞인다.
+
+```text
+seq     마친 재적재의 수. 거부된 것도 센다
+at      마친 시각
+ok      적용됐으면 true
+error   거부된 이유. 적용됐으면 null
+```
+
+신호를 보내기 전의 `seq`를 기억했다가 **오르기를 기다린다.** 물러날 app을 정지시키는
+것까지 끝나야 오른다.
+
+**`seq`는 신호의 수가 아니다.** 재적재 중에 연달아 온 `SIGHUP`은 하나로 합쳐질 수 있다.
+daemon이 재시작하면 다시 `null`에서 시작한다.
+
+**`error`에 manifest의 내용을 싣지 않는다.** TOML 오류는 틀린 줄을 그대로 인용하는데 그
+줄이 `[runtime.env]`의 비밀일 수 있고, 호스트가 socket을 app에게도 열어 줄 수 있다.
+경로와 줄 번호까지만 싣고 전문은 로그에 둔다.
+
+### `apps[].schedule` — 일정이 도는가
+
+`[schedule]`(§89)이 없으면 `null`이다.
+
+```text
+next_at           다음 예정 시각. 표현식이 맞는 날이 없으면 null
+last              이 app의 가장 최근 예정 시각 하나. 아직 없었으면 null
+last.due_at       예정 시각
+last.started_at   깨우기 시작한 시각. due_at과의 차이가 늦은 정도다. 건너뛰었으면 null
+last.result       ok · start_failed · request_failed · skipped. 진행 중이면 null
+last.status       path로 보낸 요청의 상태 코드. path가 없거나 응답을 받지 못했으면 null
+```
+
+`start_failed`는 backoff(§77)와 메모리 부족(§78)으로 깨우지 않은 것도 포함한다.
+`request_failed`는 4xx · 5xx이거나(`status`가 있다) 응답을 받지 못한 것(`null`)이다.
+
+**가장 최근 것 하나만 둔다.** 작업이 다음 예정 시각까지 끝나지 않으면 `skipped`가 그
+자리를 차지하고, 앞의 작업의 결과는 로그에만 남는다. 재적재가 건드리지 않은 app은 `last`를
+이어 가고, spec이 바뀌어 교체된 app은 비운다 — backoff와 같다.
+
+**지나간 회차의 수는 세지 않는다.** 기기가 얼어 있던 동안의 수는 `started_at`과 `due_at`의
+차이로 알 수 있고, 시계가 몇 해를 뛰는 기기에서는 그것을 세는 일이 daemon을 붙잡는다.
 
 → [§56 CLI](../05-beyond-mvp/02-platform-features.md) ·
 [§79 Status Snapshot](#79-status-snapshot) ·

@@ -5,11 +5,12 @@
 //! Gateway는 application의 상태를 검사하지 않는다. RUNNING이든 SLEEPING이든
 //! 동일하게 `acquire()`를 호출하고, wake 여부는 AppManager가 판단한다.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::AcquireError;
+use crate::schedule::LastWake;
 
 use super::command::{AppCommand, StopReason};
 use super::lease::RequestLease;
@@ -24,11 +25,38 @@ const SHUTDOWN_ACK_MARGIN: std::time::Duration = std::time::Duration::from_secs(
 pub struct AppHandle {
     spec: Arc<AppSpec>,
     tx: mpsc::Sender<AppCommand>,
+    /// 마지막 예정된 깨움. (PRD §85, §89)
+    ///
+    /// handle과 함께 산다. 재적재가 건드리지 않은 app은 이어 가고, 교체된 app은 새로
+    /// 시작한다. lifecycle 상태가 아니므로 actor를 거치지 않는다.
+    last_wake: Arc<Mutex<Option<LastWake>>>,
 }
 
 impl AppHandle {
     pub(crate) fn new(spec: Arc<AppSpec>, tx: mpsc::Sender<AppCommand>) -> Self {
-        Self { spec, tx }
+        Self {
+            spec,
+            tx,
+            last_wake: Arc::default(),
+        }
+    }
+
+    /// 마지막 예정된 깨움. 이 app이 등록된 뒤로 없었으면 `None`. (PRD §89)
+    #[must_use]
+    pub fn last_wake(&self) -> Option<LastWake> {
+        *self
+            .last_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn update_last_wake(&self, update: impl FnOnce(&mut Option<LastWake>)) {
+        update(
+            &mut self
+                .last_wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     #[must_use]

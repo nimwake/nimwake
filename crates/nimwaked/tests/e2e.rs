@@ -3390,3 +3390,100 @@ fn a_forged_schedule_marker_is_stripped() {
     assert!(body.contains("x-kept"), "다른 header는 남는다: {body}");
     assert!(!body.contains("scheduled"), "위조한 표시가 남았다: {body}");
 }
+
+/// 재적재의 결과를 로그 없이 안다. (PRD §76, §85)
+///
+/// `nimwake-android`가 `SIGHUP` 뒤 로그에서 문구를 찾아 배포를 판단하고 있었다.
+#[test]
+fn status_reports_the_last_reload() {
+    let apps = Apps::new();
+    let port = free_port();
+    echo(&apps, "blog", port, Lifecycle::default());
+    let socket = apps.path().join("control.sock");
+    let daemon = Daemon::start_with(&apps, &["--control-socket", &socket.display().to_string()]);
+
+    let last = || {
+        let reply = control(&socket, r#"{"command":"status"}"#).expect("control socket answers");
+        assert!(reply.contains(r#""contract":1"#), "{reply}");
+        let (_, last) = reply
+            .split_once(r#""last_reload":"#)
+            .expect("last_reload is always there");
+        last.trim_end().to_owned()
+    };
+    let reload = |seq: u32| {
+        daemon.reload();
+        let prefix = format!(r#"{{"seq":{seq},"#);
+        wait_for("the reload to finish", Duration::from_secs(10), || {
+            last().starts_with(&prefix)
+        });
+        last()
+    };
+    assert_eq!(last(), "null}", "기동한 뒤 재적재가 없었다");
+
+    let accepted = reload(1);
+    assert!(accepted.contains(r#""ok":true,"error":null"#), "{accepted}");
+
+    // 집합 검증이 거부한다.
+    echo(&apps, "clash", port, Lifecycle::default());
+    let rejected = reload(2);
+    assert!(rejected.contains(r#""ok":false"#), "{rejected}");
+    assert!(rejected.contains("duplicate port"), "{rejected}");
+
+    // 읽지 못한 것도 센다. **틀린 줄의 내용은 싣지 않는다** — 비밀일 수 있다.
+    apps.manifest("clash", "name = \"clash\"\nTOKEN = hunter2\n");
+    let unreadable = reload(3);
+    assert!(unreadable.contains(r#""ok":false"#), "{unreadable}");
+    assert!(unreadable.contains("line 2"), "{unreadable}");
+    assert!(!unreadable.contains("hunter2"), "{unreadable}");
+
+    for name in ["blog", "clash"] {
+        std::fs::remove_dir_all(apps.path().join(name)).expect("manifest dir is removable");
+    }
+    let empty = reload(4);
+    assert!(empty.contains("no manifests found"), "{empty}");
+
+    echo(&apps, "blog", port, Lifecycle::default());
+    let recovered = reload(5);
+    assert!(recovered.contains(r#""ok":true"#), "{recovered}");
+}
+
+/// 일정이 도는지 로그를 세지 않고 안다. (PRD §85, §89)
+#[test]
+fn status_reports_the_schedule() {
+    let apps = Apps::new();
+    echo(&apps, "plain", free_port(), Lifecycle::default());
+    echo_scheduled(&apps, "good", free_port(), "* * * * *", "path = \"/\"");
+    echo_scheduled(
+        &apps,
+        "bad",
+        free_port(),
+        "* * * * *",
+        "path = \"/status/503\"",
+    );
+    let socket = apps.path().join("control.sock");
+    let _daemon = Daemon::start_with(&apps, &["--control-socket", &socket.display().to_string()]);
+
+    let schedule = |app: &str| {
+        let reply = control(&socket, r#"{"command":"status"}"#).expect("control socket answers");
+        let (_, rest) = reply
+            .split_once(&format!(r#""name":"{app}""#))
+            .expect("the app is listed");
+        let (_, rest) = rest.split_once(r#""schedule":"#).expect("always there");
+        let end = rest.find(r#"{"name":"#).unwrap_or(rest.len());
+        rest[..end].to_owned()
+    };
+    assert!(schedule("plain").starts_with("null"), "일정이 없다");
+    let before = schedule("good");
+    assert!(before.starts_with(r#"{"next_at":"20"#), "{before}");
+    assert!(before.contains(r#":00Z","last":"#), "{before}");
+
+    wait_for("both schedules to run", Duration::from_secs(90), || {
+        schedule("good").contains(r#""result":"ok","status":200"#)
+            && schedule("bad").contains(r#""result":"request_failed","status":503"#)
+    });
+
+    // 사람이 읽는 표는 그대로다.
+    let (code, table, _) = cli(&["status"], Some(&socket));
+    assert_eq!(code, 0);
+    assert!(table.contains("RUNNING"), "{table}");
+}
