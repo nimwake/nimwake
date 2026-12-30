@@ -104,6 +104,30 @@ pub enum ManifestError {
     },
 }
 
+impl ManifestError {
+    /// 상태 창구(§85)에 실어도 되는 설명. **manifest의 내용을 담지 않는다.**
+    ///
+    /// TOML 오류는 틀린 줄을 그대로 인용한다. 그 줄이 `[runtime.env]`의 비밀일 수
+    /// 있고, control socket은 app에게도 열려 있을 수 있다. 위치만 남긴다 — 전문은
+    /// 로그에 있다.
+    #[must_use]
+    pub fn redacted(&self) -> String {
+        match self {
+            Self::Parse { path, source } => {
+                let rendered = source.to_string();
+                // 첫 줄은 `TOML parse error at line 3, column 9`다. 인용은 그 아래에 온다.
+                let place = rendered
+                    .lines()
+                    .next()
+                    .filter(|line| line.starts_with("TOML parse error at line "))
+                    .unwrap_or("TOML parse error");
+                format!("failed to parse manifest `{}`: {place}", path.display())
+            }
+            Self::Read { .. } | Self::Invalid { .. } => self.to_string(),
+        }
+    }
+}
+
 /// manifest / registry 검증 실패.
 ///
 /// 요구사항: PRD §21 Manifest Validation.

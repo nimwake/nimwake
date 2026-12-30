@@ -456,6 +456,7 @@ async fn reload_on_hangup(
             Ok(specs) => specs,
             Err(error) => {
                 warn!(%error, dir = %apps_dir.display(), "reload failed to read manifests; keeping the current set");
+                registry.record_reload(Some(error.redacted()));
                 continue;
             }
         };
@@ -465,11 +466,16 @@ async fn reload_on_hangup(
                 dir = %apps_dir.display(),
                 "reload found no manifests; keeping the current set",
             );
+            registry.record_reload(Some(format!(
+                "no manifests found under `{}`",
+                apps_dir.display(),
+            )));
             continue;
         }
 
         match registry.reload(specs).await {
             Ok(outcome) => {
+                registry.record_reload(None);
                 println!(
                     "reloaded: +{} -{} ~{} ={}",
                     outcome.added.len(),
@@ -482,6 +488,7 @@ async fn reload_on_hangup(
             }
             Err(error) => {
                 warn!(%error, "reload rejected by validation; keeping the current set");
+                registry.record_reload(Some(error.to_string()));
             }
         }
     }

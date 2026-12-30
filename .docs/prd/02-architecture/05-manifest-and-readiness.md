@@ -165,7 +165,8 @@ spec이 같은 application     건드리지 않는다
 §22의 검증은 **집합 전체**를 본다 — unique host, unique port, gateway port 충돌.
 일부만 적용하면 어떤 manifest 파일과도 일치하지 않는 상태가 남는다.
 
-재적재가 실패하면 로그에 이유를 남기고 기존 상태로 계속 서빙한다. daemon은
+재적재가 실패하면 로그에 이유를 남기고 기존 상태로 계속 서빙한다. 신호를 보낸 쪽은
+결과를 `status`의 `last_reload`로 안다([§85](../04-platform/03-host-interface.md#85-control-socket)). daemon은
 종료하지 않는다. 기동 시점의 검증 실패는 종료 코드 `78`이지만(§74), 재적재
 실패는 이미 서빙 중인 application을 내릴 이유가 되지 않는다.
 
@@ -577,7 +578,7 @@ scale-to-zero와 뜻이 맞지 않는다.
 | §24 HTTP 계약 | 예정된 깨움은 요청이 아니다. 상태 코드도 경로도 더하지 않는다. 밖에서 온 `Nimwake-Scheduled`만 지운다 |
 | §79 로그 · §86 표 | 일정은 manifest에 있다. 다음 due를 표에 넣지 않는다 |
 | §76 SIGHUP | 재적재가 일정을 다시 읽는다. 바뀐 일정은 다음 due부터 적용된다 |
-| 실행 기록 | 남기지 않는다. 상태 저장이 없으므로 재시작하면 사라진다 |
+| 실행 기록 | 디스크에 남기지 않는다. 가장 최근 예정 시각 하나만 메모리에 두고 [§85](../04-platform/03-host-interface.md#85-control-socket)의 `status`로 보여 준다. 재시작하면 사라진다 |
 
 → [§21 Application Manifest](#21-application-manifest) ·
 [§25 Request Tracking](06-gateway-and-requests.md#25-request-tracking) ·

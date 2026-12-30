@@ -3,7 +3,7 @@
 mod backoff;
 pub mod cidr;
 mod command;
-mod cron;
+pub(crate) mod cron;
 mod effect;
 mod handle;
 mod lease;

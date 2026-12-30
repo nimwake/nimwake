@@ -11,7 +11,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 use tokio::sync::Notify;
 use tracing::info;
@@ -44,6 +45,18 @@ impl ReloadOutcome {
     pub fn changed(&self) -> bool {
         !self.added.is_empty() || !self.removed.is_empty() || !self.replaced.is_empty()
     }
+}
+
+/// 마지막으로 **마친** 재적재. (PRD §76, §85)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReload {
+    /// 마친 재적재의 수. 거부된 것도 센다. 신호의 수가 아니다 — 연달아 온
+    /// `SIGHUP`은 합쳐질 수 있다.
+    pub seq: u64,
+    /// 마친 시각.
+    pub at: SystemTime,
+    /// 거부된 이유. `None`이면 적용됐다.
+    pub error: Option<String>,
 }
 
 struct Inner {
@@ -101,6 +114,7 @@ pub struct AppRegistry {
     limits: Limits,
     /// 재적재가 집합을 바꿨다는 알림. 기다리는 쪽은 스케줄러 하나다. (PRD §89)
     reloaded: Notify,
+    last_reload: Mutex<Option<LastReload>>,
 }
 
 impl AppRegistry {
@@ -121,6 +135,7 @@ impl AppRegistry {
             gateway_port,
             limits,
             reloaded: Notify::new(),
+            last_reload: Mutex::new(None),
         })
     }
 
@@ -253,6 +268,32 @@ impl AppRegistry {
     /// 하나를 남긴다. 그래서 기다리는 쪽은 **하나뿐이어야 한다.**
     pub(crate) async fn reloaded(&self) {
         self.reloaded.notified().await;
+    }
+
+    /// 재적재 하나가 끝났음을 남긴다. `error`가 `None`이면 적용됐다. (PRD §76)
+    ///
+    /// [`Self::reload`]가 스스로 남기지 않는다. manifest를 읽지 못하면 거기까지
+    /// 오지 못하는데, 신호를 보낸 쪽은 그 결과도 기다린다.
+    pub fn record_reload(&self, error: Option<String>) {
+        let mut last = self
+            .last_reload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = last.as_ref().map_or(0, |last| last.seq) + 1;
+        *last = Some(LastReload {
+            seq,
+            at: SystemTime::now(),
+            error,
+        });
+    }
+
+    /// 마지막으로 마친 재적재. 기동한 뒤로 없었으면 `None`.
+    #[must_use]
+    pub fn last_reload(&self) -> Option<LastReload> {
+        self.last_reload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// 모든 application을 정지시키고 actor를 종료한다.
