@@ -37,6 +37,7 @@ Nimwake 제품 요구사항 정의서. **이 트리가 원장(Single Source of T
 - [CI Strategy](03-delivery/06-ci-strategy.md) — `§44`
 - [Performance Goals와 Regression](03-delivery/07-performance-baseline.md) — `§45`, `§73`
 - [Core MVP Definition of Done](03-delivery/08-definition-of-done.md) — `§65`
+- [1.0.0 결정](03-delivery/09-v1-decision.md) — `§90`
 
 ## 플랫폼 — `04-platform/`
 
@@ -62,7 +63,7 @@ Nimwake 제품 요구사항 정의서. **이 트리가 원장(Single Source of T
 `§N`은 문서 간 참조를 위한 **안정 식별자**다.
 
 - 섹션을 다른 파일로 옮기더라도 번호는 유지한다.
-- 새 섹션은 기존 번호 사이에 끼워 넣지 않고 **다음 빈 번호를 사용한다.** (현재 최대: `§81`)
+- 새 섹션은 기존 번호 사이에 끼워 넣지 않고 **다음 빈 번호를 사용한다.** (현재 최대: `§90`)
 - 따라서 파일 안에서 번호가 연속하지 않을 수 있다. 읽는 순서는 파일 이름의 `NN` 접두사가 결정한다.
 
 ### 설계 리뷰로 추가된 섹션

@@ -16,6 +16,8 @@ tracing-subscriber.workspace = true
 # E2E는 실제 바이너리를 띄우고 fixture를 실행한다. (PRD §41)
 [dev-dependencies]
 nimwake-fixtures = { path = "../nimwake-fixtures" }
+# 상태 JSON의 모양을 본다. 테스트에만 쓴다.
+serde_json = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true }

@@ -47,7 +47,7 @@ def slug(heading: str) -> str:
 #
 # 이 세션에 SECURITY.md의 §75·§79·§81 링크 경로를 틀렸고, 검사가 `.docs/`만
 # 보고 있어서 통과했다. 공개 저장소의 첫 화면이 가리키는 곳이다.
-ROOT_DOCS = ("README.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md")
+ROOT_DOCS = ("README.md", "CONTRACT.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md")
 
 
 def markdown_files() -> list[pathlib.Path]:
@@ -313,6 +313,103 @@ def crate_list(problems: list[str]) -> int:
     return len(actual)
 
 
+CONTRACT = pathlib.Path("CONTRACT.md")
+DECISION = PRD / "03-delivery" / "09-v1-decision.md"
+OPTIONS_SOURCE = pathlib.Path("crates/nimwaked/src/options.rs")
+RELEASE_WORKFLOW = pathlib.Path(".github/workflows/release.yml")
+# manifest의 table과 그것을 읽는 struct.
+MANIFEST_TABLES = {
+    "ServerSpec": "server",
+    "RuntimeSpec": "runtime",
+    "ScheduleSpec": "schedule",
+    "LifecycleSpec": "lifecycle",
+}
+# 약속하지 않는 플래그. CONTRACT.md의 "Not promised"에 있어야 한다.
+UNPROMISED_FLAGS = {"--trace-json"}
+
+
+def section(text: str, heading: str) -> str:
+    """`## heading`부터 다음 `## `까지."""
+    _, _, rest = text.partition(f"\n## {heading}\n")
+    return rest.split("\n## ", 1)[0]
+
+
+def check_contract(problems: list[str]) -> int:
+    """CONTRACT.md가 코드와 같은가. (PRD §90)
+
+    **양쪽으로 본다.** 문서에만 있으면 없는 것을 약속하는 것이고, 코드에만 있으면
+    더한 것을 적지 않은 것이다. 동작이 약속대로인지는 `tests/contract.rs`가 본다.
+    """
+    sources = (CONTRACT, DECISION, SPEC_SOURCE, OPTIONS_SOURCE, RELEASE_WORKFLOW)
+    missing = [path.as_posix() for path in sources if not path.is_file()]
+    if missing:
+        problems.append(f"계약을 대조할 수 없다: {', '.join(missing)}가 없다")
+        return 0
+    text = CONTRACT.read_text(encoding="utf-8")
+    spec = SPEC_SOURCE.read_text(encoding="utf-8")
+
+    def compare(what: str, written: set[str], actual: set[str]) -> None:
+        for name in sorted(written - actual):
+            problems.append(f"CONTRACT.md가 {what} `{name}`을 약속하는데 코드에 없다")
+        for name in sorted(actual - written):
+            problems.append(f"{what} `{name}`이 코드에 있는데 CONTRACT.md에 없다")
+
+    # manifest의 키.
+    keys = {"name"}
+    for struct, table in MANIFEST_TABLES.items():
+        body = re.search(rf"pub struct {struct} \{{\n(.*?)\n\}}", spec, re.S)
+        if not body:
+            problems.append(f"spec.rs에서 `{struct}`를 찾지 못했다 — 이 검사도 같이 고친다")
+            continue
+        fields = re.findall(r"^    pub (\w+):", body.group(1), re.M)
+        keys.update(f"{table}.{field}" for field in fields)
+    rows = dict(
+        re.findall(r"^\| `([a-z_.]+)` \| ([^|]+?) \|", section(text, "Manifest"), re.M)
+    )
+    compare("manifest 키", set(rows), keys)
+
+    # 기본값. 숫자인 것은 상수와 대조한다.
+    code = dict(RUST_DEFAULT.findall(spec))
+    for key, default in rows.items():
+        constant = key.rpartition(".")[2].upper()
+        if constant in code and default != f"`{code[constant]}`":
+            problems.append(
+                f"CONTRACT.md의 `{key}` 기본값은 {default}인데 코드는 {code[constant]}다"
+            )
+
+    # nimwaked의 플래그.
+    options = OPTIONS_SOURCE.read_text(encoding="utf-8")
+    usage = options.partition('USAGE: &str = "')[2].partition('";')[0]
+    flags = set(re.findall(r"^    (?:-\w, )?(--[a-z-]+)", usage, re.M))
+    written = set(re.findall(r"^\| `(--[a-z-]+)", section(text, "`nimwaked`"), re.M))
+    compare("플래그", written, flags - UNPROMISED_FLAGS)
+    for flag in sorted(UNPROMISED_FLAGS):
+        if flag not in section(text, "Not promised"):
+            problems.append(f"`{flag}`은 약속하지 않는 플래그인데 CONTRACT.md가 말하지 않는다")
+
+    # 릴리스 파일의 이름.
+    workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    for name in re.findall(r"`([\w.-]+\.tar\.gz|commit=)`", section(text, "Release files")):
+        if name not in workflow:
+            problems.append(f"CONTRACT.md의 `{name}`이 release.yml에 없다")
+
+    # §90이 가리키는 테스트.
+    code_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in pathlib.Path("crates").glob("*/tests/*.rs")
+    )
+    promised = set()
+    for line in DECISION.read_text(encoding="utf-8").splitlines():
+        if line.startswith("| "):
+            promised.update(re.findall(r"`([a-z0-9]+(?:_[a-z0-9]+){3,})`", line))
+    for name in sorted(promised):
+        if f"fn {name}(" not in code_text:
+            problems.append(f"§90의 표가 테스트 `{name}`을 가리키는데 그런 테스트가 없다")
+    if not (rows and written and promised):
+        problems.append("CONTRACT.md나 §90에서 표를 읽지 못했다 — 모양이 바뀌었으면 이 검사도 고친다")
+    return len(rows) + len(written) + len(promised)
+
+
 def main() -> int:
     if not PRD.is_dir():
         print(f"{PRD}가 없다 — 저장소 뿌리에서 실행해야 한다", file=sys.stderr)
@@ -325,6 +422,7 @@ def main() -> int:
     defaults = check_documented_defaults(problems)
     versions = current_versions(problems)
     crates = crate_list(problems)
+    promises = check_contract(problems)
 
     if problems:
         for problem in problems:
@@ -337,7 +435,8 @@ def main() -> int:
         f"{len(markdown_files())} markdown files, links and §N references resolve, "
         f"{defaults} documented defaults match the code, "
         f"{versions} written-out versions match Cargo.toml, "
-        f"README lists all {crates} crates"
+        f"README lists all {crates} crates, "
+        f"{promises} promises in CONTRACT.md and §90 match the code"
     )
     return 0
 
